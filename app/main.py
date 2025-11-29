@@ -1,3 +1,9 @@
+import json
+import math
+import calendar
+import datetime
+import re
+
 from fastapi import (
     FastAPI,
     UploadFile,
@@ -15,33 +21,30 @@ from fastapi.middleware.cors import CORSMiddleware
 from starlette.middleware.sessions import SessionMiddleware
 
 from sqlalchemy.orm import Session
-from sqlalchemy import select, delete
+from sqlalchemy import select, delete, or_, text
+from pydantic import BaseModel
+from fastapi import Body
+
 
 from pathlib import Path
 import pandas as pd
 import io
-import math
-import calendar
-import datetime
-import json
-import math
-import calendar
-import datetime
-
-from sqlalchemy.orm import Session
-from sqlalchemy import select, delete, or_, text  # make sure text is imported
-
-from .db import SessionLocal, init_db, ReconEntry, CGDaily, CITIDaily, Employee, engine
-from .llm_client import call_llm, API_KEY, DEFAULT_MODEL, SYSTEM_PROMPT
+from sqlalchemy import text
 
 
-import re
-from sqlalchemy import select, delete, or_
-
-
-from .db import SessionLocal, init_db, ReconEntry, CGDaily, CITIDaily, Employee
+from .db import (
+    SessionLocal,
+    init_db,
+    ReconEntry,
+    CGDaily,
+    CITIDaily,
+    Employee,
+    TimeOff,
+    engine,
+)
 from .llm_client import call_llm, API_KEY, DEFAULT_MODEL, SYSTEM_PROMPT
 from .sample_data import ensure_sample_workbook
+
 
 APP_DIR = Path(__file__).resolve().parent
 DATA_DIR = APP_DIR / "data"
@@ -165,8 +168,8 @@ def status_from(total: float, submitted: float) -> str:
 def generate_sql_from_question(question: str, project_code: str | None) -> str:
     """
     Ask the LLM to produce a single safe SQL SELECT statement for SQLite
-    against our schema (employees, recon_entries, cg_daily, citi_daily).
-    Much more robust to non-perfect JSON.
+    against our schema (employees, recon_entries, cg_daily, citi_daily, time_off).
+    Robust to non-perfect JSON, and post-processes common mistakes.
     """
     schema_description = """
 We are using SQLite. The relevant tables are:
@@ -183,6 +186,7 @@ Table employees:
 - billing_rate REAL
 - role TEXT
 - manager TEXT
+- annual_leave_allowance INTEGER
 - status TEXT      -- 'Active' or 'Inactive'
 - start_date DATE
 - end_date DATE
@@ -225,6 +229,21 @@ Table citi_daily:
 - date DATE
 - hours REAL
 - project_code TEXT
+
+Table time_off:
+- id INTEGER PRIMARY KEY
+- employee_id INTEGER   -- optional link to employees.id
+- citi_email TEXT
+- start_date DATE
+- end_date DATE
+- days REAL             -- working days in this time off
+- leave_type TEXT       -- 'Planned', 'Sick', 'Unpaid', etc.
+- reason TEXT
+- status TEXT           -- 'Pending', 'Approved', 'Rejected'
+
+VERY IMPORTANT:
+- There is NO 'projects' table. Do NOT select from or join 'projects'.
+- Project code and project name always come from recon_entries.project_code and recon_entries.project_name.
 """
 
     project_filter_hint = (
@@ -233,6 +252,50 @@ Table citi_daily:
         if project_code
         else ""
     )
+
+    examples = """
+Examples of correct queries:
+
+1) Employees with mismatched timesheets for November 2025:
+SELECT
+  e.employee_id,
+  e.name,
+  e.cg_email,
+  e.citi_email,
+  r.month,
+  r.reconciled_status,
+  r.status_cg,
+  r.status_citi
+FROM employees e
+JOIN recon_entries r
+  ON e.citi_email = r.citi_email
+WHERE r.month = '2025-11'
+  AND r.reconciled_status = 'Mismatch';
+
+2) Billing summary by project for November 2025:
+SELECT
+  r.project_code,
+  r.project_name,
+  SUM(r.submitted_hours_cg * r.billing_rate) AS cg_billing,
+  SUM(r.submitted_hours_citi * r.billing_rate) AS citi_billing
+FROM recon_entries r
+WHERE r.month = '2025-11'
+  AND r.reconciled_status = 'Completed'
+GROUP BY r.project_code, r.project_name;
+
+3) Leave usage vs allowance by employee for 2025:
+SELECT
+  e.employee_id,
+  e.name,
+  e.annual_leave_allowance,
+  COALESCE(SUM(t.days), 0) AS days_taken
+FROM employees e
+LEFT JOIN time_off t
+  ON e.id = t.employee_id
+  AND t.status = 'Approved'
+  AND strftime('%Y', t.start_date) = '2025'
+GROUP BY e.employee_id, e.name, e.annual_leave_allowance;
+"""
 
     prompt = f"""
 You are an assistant that writes SQL queries for SQLite.
@@ -244,20 +307,32 @@ Database schema:
 {schema_description}
 {project_filter_hint}
 
-Important join guidance:
+Here are some example patterns:
+{examples}
+
+Important rules:
+- Use ONLY the columns listed in the schema. Do NOT invent new tables or columns.
+- There is NO 'projects' table. Never use 'projects' in FROM or JOIN.
+- For recon_entries, there is NO 'status' column. Use:
+    - reconciled_status (overall status)
+    - status_cg (Capgemini timesheet status)
+    - status_citi (Citi timesheet status)
+- If you need to compare employee vs recon status, compare:
+    - employees.status (Active/Inactive)
+    - recon_entries.reconciled_status (Completed/Partial/Mismatch/Not Completed)
 - If you need to join employees and recon_entries, use:
-  employees.citi_email = recon_entries.citi_email
+    employees.citi_email = recon_entries.citi_email
   (do NOT join on employees.id, because recon_entries.employee_id is a TEXT business ID).
 - For "completed timesheets" use reconciled_status = 'Completed' in recon_entries.
 - For "mismatched timesheets" use reconciled_status = 'Mismatch'.
-- When the question refers to a specific month like 'Nov 2025' or 'November 2025',
-  convert it to the month column in format 'YYYY-MM' (e.g. '2025-11') and filter by that.
+- For leave questions, use time_off together with employees.annual_leave_allowance and SUM(time_off.days).
+- The recon_entries.month column is already in 'YYYY-MM' text format.
+  Do NOT wrap it in strftime(); just filter like: month = '2025-11'.
 
 Output format:
 - Return a SINGLE SQL statement.
 - The statement MUST be a SELECT only. No INSERT/UPDATE/DELETE/DROP/PRAGMA etc.
 - Do not use multiple statements or semicolons.
-- Prefer simple column names and WHERE/LIMIT clauses.
 
 Return your answer as JSON with keys:
 - "sql": the SQL SELECT statement as a string
@@ -271,7 +346,7 @@ Return your answer as JSON with keys:
         system_prompt="You are a SQL generator that outputs only JSON.",
     )
 
-    # 1) Get the raw text response
+    # Get raw text from Capgemini API response
     if isinstance(raw, dict):
         text_out = raw.get("content") or raw.get("text") or raw.get("result")
     else:
@@ -279,7 +354,7 @@ Return your answer as JSON with keys:
     if text_out is None:
         raise HTTPException(500, f"SQL generator returned empty response: {raw}")
 
-    # 2) First try: strict JSON parse
+    # ---------- 1) Try strict JSON ----------
     sql_clean: str | None = None
     try:
         obj = json.loads(text_out)
@@ -288,27 +363,51 @@ Return your answer as JSON with keys:
     except Exception:
         sql_clean = None
 
-    # 3) Fallback: regex extract "sql": "..."
+    # ---------- 2) Fallback: regex "sql": "..." ----------
     if not sql_clean:
         m = re.search(r'"sql"\s*:\s*"(.+?)"', text_out, flags=re.DOTALL | re.IGNORECASE)
         if not m:
-            # try looser pattern (single quotes)
-            m = re.search(r"'sql'\s*:\s*'(.+?)'", text_out, flags=re.DOTALL | re.IGNORECASE)
+            m = re.search(
+                r"'sql'\s*:\s*'(.+?)'", text_out, flags=re.DOTALL | re.IGNORECASE
+            )
         if not m:
             raise HTTPException(
                 500,
                 f"SQL generator returned invalid JSON or could not find 'sql': {text_out}",
             )
+
         sql_raw = m.group(1)
-        # Fix backslash-newline line continuations and escaped quotes
+
+        # 🔹 Clean typical escaping from LLM
+        # Handle literal "\n" and "\t" BEFORE we strip bare backslashes.
+        sql_raw = sql_raw.replace("\\n", " ")
+        sql_raw = sql_raw.replace("\\t", " ")
+        # Handle real newlines if any slipped through
         sql_raw = sql_raw.replace("\\\n", " ")
         sql_raw = sql_raw.replace("\n", " ")
+        # Unescape quotes
         sql_raw = sql_raw.replace('\\"', '"')
+
         sql_clean = sql_raw
 
+    # Trim and strip trailing semicolon/backticks
     sql_clean = sql_clean.strip().strip("`").strip().strip(";")
 
-    # 4) Patch common wrong join: employees.id = r.employee_id -> use citi_email
+    # ---------- Extra cleaning for stray backslashes ----------
+    sql_clean = sql_clean.replace("\\", " ")
+
+    # ---------- Normalise whitespace & remove "n t" artefacts ----------
+    # Collapse any weird whitespace sequences (tabs, multiple spaces, etc.)
+    sql_clean = re.sub(r"\s+", " ", sql_clean)
+
+    # If the model emitted "\n\t" and we stripped "\" we might get " n t ".
+    # Remove standalone "n t" tokens safely.
+    sql_clean = re.sub(r"\bn\s+t\b", " ", sql_clean)
+    sql_clean = re.sub(r"\s+", " ", sql_clean).strip()
+
+    # ---------- Post-processing / patch common LLM mistakes ----------
+
+    # 1) Fix wrong join on employees.id
     sql_clean = re.sub(
         r"join\s+recon_entries\s+r\s+on\s+e\.id\s*=\s*r\.employee_id",
         "JOIN recon_entries r ON e.citi_email = r.citi_email",
@@ -316,14 +415,96 @@ Return your answer as JSON with keys:
         flags=re.IGNORECASE,
     )
 
-    # 5) Safety checks
+    # 2) Fix references to non-existent re.status / recon_entries.status
+    sql_clean = re.sub(
+        r"\bre\.status\b", "re.reconciled_status", sql_clean, flags=re.IGNORECASE
+    )
+    sql_clean = re.sub(
+        r"\brecon_entries\.status\b",
+        "recon_entries.reconciled_status",
+        sql_clean,
+        flags=re.IGNORECASE,
+    )
+
+    # 3) Remove unnecessary strftime('%Y-%m', re.month) on TEXT column
+    sql_clean = re.sub(
+        r"strftime\(\s*'%Y-%m'\s*,\s*re\.month\s*\)",
+        "re.month",
+        sql_clean,
+        flags=re.IGNORECASE,
+    )
+    sql_clean = re.sub(
+        r"strftime\(\s*'%Y-%m'\s*,\s*recon_entries\.month\s*\)",
+        "recon_entries.month",
+        sql_clean,
+        flags=re.IGNORECASE,
+    )
+
+    # 4) Fix alias 'time_off to' -> 'time_off t_off' and its usages 'to.'
+    sql_clean = re.sub(
+        r"\btime_off\s+to\b", "time_off t_off", sql_clean, flags=re.IGNORECASE
+    )
+    sql_clean = re.sub(r"\bto\.", "t_off.", sql_clean)
+
+    # 5) Fix typo for submitted_hours_cg if LLM writes it incorrectly
+    sql_clean = re.sub(
+        r"\bre\.submitted_hours_cg\b",
+        "re.submitted_hours_cg",
+        sql_clean,
+        flags=re.IGNORECASE,
+    )
+
+    # 6) Remove invented 'projects' table joins and map p.* → recon_entries.*
+    #    First nuke the join clause.
+    sql_clean = re.sub(
+        r"\s+left\s+join\s+projects\s+p\s+on\s+.*?(?=(left join|right join|inner join|where|group by|order by|$))",
+        " ",
+        sql_clean,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    sql_clean = re.sub(
+        r"\s+join\s+projects\s+p\s+on\s+.*?(?=(left join|right join|inner join|where|group by|order by|$))",
+        " ",
+        sql_clean,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    #    Then replace p.project_name / p.project_code with recon_entries alias guesses.
+    sql_clean = re.sub(
+        r"\bp\.project_name\b", "rg.project_name", sql_clean, flags=re.IGNORECASE
+    )
+    sql_clean = re.sub(
+        r"\bp\.project_code\b", "rg.project_code", sql_clean, flags=re.IGNORECASE
+    )
+    # Fallback if alias is 're' not 'rg'
+    sql_clean = re.sub(
+        r"\bre\.project_name\b", "re.project_name", sql_clean, flags=re.IGNORECASE
+    )
+    sql_clean = re.sub(
+        r"\bre\.project_code\b", "re.project_code", sql_clean, flags=re.IGNORECASE
+    )
+
+    # ---------- Safety checks ----------
+
+    sql_clean = sql_clean.strip()
     if not sql_clean.lower().startswith("select"):
         raise HTTPException(500, f"Generated SQL is not a SELECT: {sql_clean}")
 
-    forbidden = ["insert ", "update ", "delete ", "drop ", "alter ", "pragma ", "attach ", "detach "]
+    forbidden = [
+        "insert ",
+        "update ",
+        "delete ",
+        "drop ",
+        "alter ",
+        "pragma ",
+        "attach ",
+        "detach ",
+    ]
     lower_sql = sql_clean.lower()
     if any(tok in lower_sql for tok in forbidden):
-        raise HTTPException(500, f"Generated SQL contains forbidden operations: {sql_clean}")
+        raise HTTPException(
+            500, f"Generated SQL contains forbidden operations: {sql_clean}"
+        )
 
     return sql_clean
 
@@ -512,6 +693,7 @@ def ingest_workbook(content: bytes, db: Session):
                 400, f"Workbook must include sheets: {', '.join(required_sheets)}"
             )
 
+    # --------- Monthly sheets (CG / CITI) ---------
     df_cg = pd.read_excel(xls, sheet_name="CG")
     df_citi = pd.read_excel(xls, sheet_name="CITI")
     df_cg.columns = [c.strip() for c in df_cg.columns]
@@ -533,7 +715,7 @@ def ingest_workbook(content: bytes, db: Session):
         suffixes=("_cg", "_citi"),
     )
 
-    # ⚠️ Ensure uniqueness: one row per (Citi Email, Month)
+    # Ensure uniqueness: one row per (Citi Email, Month)
     merged = merged.sort_values(by=["Citi Email", "Month"])
     merged = merged.drop_duplicates(subset=["Citi Email", "Month"], keep="last")
 
@@ -584,15 +766,31 @@ def ingest_workbook(content: bytes, db: Session):
         submitted_citi = float(row.get("Submitted Hours(Citi)") or 0)
         holidays_csv = str(row.get("Holidays") or "")
 
-        expected = expected_hours_for_month(year, mon, holidays_csv or None)
-        status_cg = status_from(total_cg or expected, submitted_cg)
-        status_citi = status_from(total_citi or expected, submitted_citi)
-        reconciled_hours = min(submitted_cg, submitted_citi)
-        diff = abs(submitted_cg - submitted_citi)
+        # ---- Expected hours logic with holidays + approved time off ----
+        base_expected = expected_hours_for_month(year, mon, holidays_csv or None)
 
-        if submitted_cg == 0 and submitted_citi == 0:
+        # Approved time off for this email in this month (in hours)
+        timeoff_hours = approved_timeoff_hours_for_month(db, citi_email, year, mon)
+
+        # Effective expected after subtracting approved time off
+        effective_expected = max(base_expected - timeoff_hours, 0.0)
+
+        # For status comparison, use effective expected (not raw 160)
+        submitted_cg = float(submitted_cg or 0.0)
+        submitted_citi = float(submitted_citi or 0.0)
+
+        # Status per system vs effective expected
+        status_cg = status_from(effective_expected, submitted_cg)
+        status_citi = status_from(effective_expected, submitted_citi)
+
+        # Reconciled hours: what we can honestly bill, capped by effective expected
+        reconciled_hours = min(submitted_cg, submitted_citi, effective_expected)
+        diff = abs(submitted_cg - submitted_citi)
+        tol = 0.01
+
+        if submitted_cg <= tol and submitted_citi <= tol:
             reconciled_status = "Not Completed"
-        elif diff > 0.01:
+        elif diff > tol:
             reconciled_status = "Mismatch"
         elif status_cg == "Completed" and status_citi == "Completed":
             reconciled_status = "Completed"
@@ -613,6 +811,7 @@ def ingest_workbook(content: bytes, db: Session):
             year=year,
             mon=mon,
         )
+
         db.add(
             ReconEntry(
                 employee_id=eid,
@@ -633,15 +832,17 @@ def ingest_workbook(content: bytes, db: Session):
                 submitted_hours_citi=submitted_citi,
                 holidays=holidays_csv or None,
                 status_citi=status_citi,
-                expected_hours=expected,
+                # Store EFFECTIVE expected (after time off)
+                expected_hours=effective_expected,
                 reconciled_hours=reconciled_hours,
                 reconciled_status=reconciled_status,
                 reminders=0,
             )
         )
+
     db.commit()
 
-    # Daily sheets
+    # --------- Daily sheets (CG_DAILY / CITI_DAILY) ---------
     df_cg_d = pd.read_excel(xls, sheet_name="CG_DAILY")
     df_ci_d = pd.read_excel(xls, sheet_name="CITI_DAILY")
     df_cg_d.columns = [c.strip() for c in df_cg_d.columns]
@@ -662,6 +863,7 @@ def ingest_workbook(content: bytes, db: Session):
         )
     )
 
+    # Clear existing daily rows for months covered in this workbook
     for ym in months_daily:
         start, end = month_to_range(ym)
         db.execute(
@@ -671,41 +873,147 @@ def ingest_workbook(content: bytes, db: Session):
             delete(CITIDaily).where(CITIDaily.date >= start, CITIDaily.date <= end)
         )
 
-    def extract_pcode(row):
+    def extract_pcode(row, db_session: Session, citi_email: str, date_obj: datetime.date):
+        """
+        Prefer project code from sheet; if missing, fall back to monthly ReconEntry
+        for this (citi_email, month). This avoids 'UNKNOWN' when we actually know it.
+        """
+        # 1) direct from sheet
         for key in ["Project Code", "ProjectCode", "Proj Code", "Project"]:
             if key in row and not pd.isna(row[key]):
                 val = str(row[key]).strip()
                 if val:
                     return val
+
+        # 2) fallback: lookup in ReconEntry for this email + month
+        ym = f"{date_obj.year:04d}-{date_obj.month:02d}"
+        rec = db_session.execute(
+            select(ReconEntry.project_code).where(
+                ReconEntry.citi_email == citi_email,
+                ReconEntry.month == ym,
+            )
+        ).scalar_one_or_none()
+        if rec:
+            return rec
+
+        # 3) still unknown
         return "UNKNOWN"
 
+    # Insert CG daily
     for _, r in df_cg_d.iterrows():
         try:
+            c_email = str(r["Citi Email"])
+            date_val = pd.to_datetime(r["Date"]).date()
+            pcode = extract_pcode(r, db, c_email, date_val)
             db.add(
                 CGDaily(
-                    citi_email=str(r["Citi Email"]),
-                    date=pd.to_datetime(r["Date"]).date(),
+                    citi_email=c_email,
+                    date=date_val,
                     hours=float(r.get("Hours", 0) or 0),
-                    project_code=extract_pcode(r),
+                    project_code=pcode,
                 )
             )
         except Exception:
+            # best-effort; skip malformed rows
             pass
 
+    # Insert CITI daily
     for _, r in df_ci_d.iterrows():
         try:
+            c_email = str(r["Citi Email"])
+            date_val = pd.to_datetime(r["Date"]).date()
+            pcode = extract_pcode(r, db, c_email, date_val)
             db.add(
                 CITIDaily(
-                    citi_email=str(r["Citi Email"]),
-                    date=pd.to_datetime(r["Date"]).date(),
+                    citi_email=c_email,
+                    date=date_val,
                     hours=float(r.get("Hours", 0) or 0),
-                    project_code=extract_pcode(r),
+                    project_code=pcode,
                 )
             )
         except Exception:
             pass
 
     db.commit()
+
+
+def working_days_between(start: datetime.date, end: datetime.date) -> int:
+    """Count working days (Mon–Fri) between start and end inclusive."""
+    if end < start:
+        start, end = end, start
+    days = 0
+    cur = start
+    one = datetime.timedelta(days=1)
+    while cur <= end:
+        if not is_weekend(cur):
+            days += 1
+        cur += one
+    return days
+
+HOURS_PER_DAY = 8  # adjust if your org uses a different standard
+
+
+def working_days_overlap_in_month(
+    start: datetime.date, end: datetime.date, year: int, month: int
+) -> int:
+    """
+    Number of working days where [start, end] overlaps with the given month (year, month).
+    Used to pro-rate approved time off per month.
+    """
+    if end < start:
+        start, end = end, start
+
+    first_of_month = datetime.date(year, month, 1)
+    _, last_day = calendar.monthrange(year, month)
+    last_of_month = datetime.date(year, month, last_day)
+
+    # intersection of [start, end] with [first_of_month, last_of_month]
+    start_clamped = max(start, first_of_month)
+    end_clamped = min(end, last_of_month)
+    if end_clamped < start_clamped:
+        return 0
+
+    days = 0
+    cur = start_clamped
+    one = datetime.timedelta(days=1)
+    while cur <= end_clamped:
+        if not is_weekend(cur):
+            days += 1
+        cur += one
+    return days
+
+
+def approved_timeoff_hours_for_month(
+    db: Session, citi_email: str | None, year: int, month: int
+) -> float:
+    """
+    Sum of approved time off hours for a resource in a specific month.
+    Uses working-day overlap and HOURS_PER_DAY.
+    """
+    if not citi_email:
+        return 0.0
+
+    first_of_month = datetime.date(year, month, 1)
+    _, last_day = calendar.monthrange(year, month)
+    last_of_month = datetime.date(year, month, last_day)
+
+    q = select(TimeOff).where(
+        TimeOff.citi_email == citi_email,
+        TimeOff.status == "Approved",
+        TimeOff.start_date <= last_of_month,
+        TimeOff.end_date >= first_of_month,
+    )
+    rows = db.execute(q).scalars().all()
+
+    total_hours = 0.0
+    for t in rows:
+        overlap_days = working_days_overlap_in_month(
+            t.start_date, t.end_date, year, month
+        )
+        total_hours += overlap_days * HOURS_PER_DAY
+
+    return total_hours
+
 
 
 # ----------------- Auth helpers -----------------
@@ -770,6 +1078,11 @@ def chatbot_page():
 @app.get("/employees", response_class=HTMLResponse)
 def employees_page():
     return (APP_DIR / "static" / "employees.html").read_text(encoding="utf-8")
+
+
+@app.get("/timeoff", response_class=HTMLResponse)
+def timeoff_page():
+    return (APP_DIR / "static" / "timeoff.html").read_text(encoding="utf-8")
 
 # ----------------- Admin grid upload -----------------
 
@@ -1105,8 +1418,368 @@ def send_reminder(payload: dict = Body(...), db: Session = Depends(get_db)):
     count = _trigger_reminders_for_month(db, ym, employee_ids=employee_ids)
     return {"ok": True, "count": count}
 
+# ----------------- Time-off / leave management -----------------
+
+
+@app.get("/api/timeoff")
+def list_timeoff(
+    year: int,
+    status: str | None = None,
+    db: Session = Depends(get_db),
+):
+    # Filter by start_date year
+    year_start = datetime.date(year, 1, 1)
+    year_end = datetime.date(year, 12, 31)
+
+    q = select(TimeOff).where(
+        TimeOff.start_date >= year_start,
+        TimeOff.start_date <= year_end,
+    )
+    if status in ("Pending", "Approved", "Rejected"):
+        q = q.where(TimeOff.status == status)
+
+    timeoffs = db.execute(q).scalars().all()
+
+    # Map citi_email -> employee
+    emps = db.execute(select(Employee)).scalars().all()
+    by_email = { (e.citi_email or "").lower(): e for e in emps }
+
+    items = []
+    for t in timeoffs:
+        emp = by_email.get((t.citi_email or "").lower())
+        items.append(
+            {
+                "id": t.id,
+                "employee_name": emp.name if emp else None,
+                "employee_id": emp.employee_id if emp else None,
+                "citi_email": t.citi_email,
+                "leave_type": t.leave_type,
+                "reason": t.reason,
+                "start_date": t.start_date.isoformat() if t.start_date else None,
+                "end_date": t.end_date.isoformat() if t.end_date else None,
+                "days": t.days,
+                "status": t.status,
+            }
+        )
+    return items
+
+
+@app.get("/api/timeoff/summary")
+def timeoff_summary(year: int, db: Session = Depends(get_db)):
+    year_start = datetime.date(year, 1, 1)
+    year_end = datetime.date(year, 12, 31)
+
+    emps = db.execute(select(Employee)).scalars().all()
+
+    items = []
+    total_approved_days = 0.0
+    total_pending_requests = 0
+
+    for e in emps:
+        if not e.citi_email:
+            continue
+
+        q = select(TimeOff).where(
+            TimeOff.citi_email == e.citi_email,
+            TimeOff.status == "Approved",
+            TimeOff.start_date >= year_start,
+            TimeOff.start_date <= year_end,
+        )
+        approved = db.execute(q).scalars().all()
+        used = sum(t.days or 0.0 for t in approved)
+        total_approved_days += used
+
+        q_pending = select(TimeOff).where(
+            TimeOff.citi_email == e.citi_email,
+            TimeOff.status == "Pending",
+            TimeOff.start_date >= year_start,
+            TimeOff.start_date <= year_end,
+        )
+        pending = db.execute(q_pending).scalars().all()
+        total_pending_requests += len(pending)
+
+        allowance = e.annual_leave_allowance or 15
+        remaining = max(allowance - used, 0.0)
+
+        items.append(
+            {
+                "employee_id": e.employee_id,
+                "name": e.name,
+                "citi_email": e.citi_email,
+                "allowance": allowance,
+                "used": used,
+                "remaining": remaining,
+            }
+        )
+
+    # sort by used desc for UI
+    items_sorted = sorted(items, key=lambda x: x["used"], reverse=True)
+
+    return {
+        "year": year,
+        "items": items_sorted,
+        "total_approved_days": total_approved_days,
+        "total_pending_requests": total_pending_requests,
+    }
+
+
+@app.post("/api/timeoff")
+def create_timeoff(payload: dict = Body(...), db: Session = Depends(get_db)):
+    citi_email = (payload.get("citi_email") or "").strip().lower()
+    if not citi_email:
+        raise HTTPException(400, "citi_email is required")
+
+    start_str = payload.get("start_date")
+    end_str = payload.get("end_date")
+    if not start_str or not end_str:
+        raise HTTPException(400, "start_date and end_date are required")
+
+    try:
+        start_date = datetime.date.fromisoformat(start_str)
+        end_date = datetime.date.fromisoformat(end_str)
+    except Exception:
+        raise HTTPException(400, "Invalid date format; expected YYYY-MM-DD")
+
+    leave_type = payload.get("leave_type") or "Planned"
+    reason = payload.get("reason") or ""
+
+    # Link employee_id if we know them
+    emp = (
+        db.execute(
+            select(Employee).where(Employee.citi_email == citi_email)
+        ).scalar_one_or_none()
+    )
+
+    days = working_days_between(start_date, end_date)
+
+    t = TimeOff(
+        employee_id=emp.id if emp else None,
+        citi_email=citi_email,
+        start_date=start_date,
+        end_date=end_date,
+        days=days,
+        leave_type=leave_type,
+        reason=reason,
+        status="Pending",
+    )
+    db.add(t)
+    db.commit()
+    db.refresh(t)
+
+    return {
+        "id": t.id,
+        "days": t.days,
+        "status": t.status,
+    }
+
+
+@app.post("/api/timeoff/{timeoff_id}/status")
+def update_timeoff_status(
+    timeoff_id: int,
+    payload: dict = Body(...),
+    db: Session = Depends(get_db),
+):
+    status_new = (payload.get("status") or "").strip().title()
+    if status_new not in ("Pending", "Approved", "Rejected"):
+        raise HTTPException(400, "status must be Pending, Approved, or Rejected")
+
+    t = db.get(TimeOff, timeoff_id)
+    if not t:
+        raise HTTPException(404, "Time off request not found")
+
+    t.status = status_new
+    db.commit()
+    return {"ok": True}
+
 
 # ----------------- Chatbot -----------------
+def summarise_query_result(question: str, sql: str, rows) -> str:
+    """
+    Take the user question, the SQL that was run, and DB rows,
+    and produce a **deterministic** English answer – no LLM here.
+    """
+    # rows is a list of Row objects; convert to list[dict]
+    data = [dict(r._mapping) for r in rows]
+    if not data:
+        return (
+            "I ran the following query but did not find any matching records:\n\n"
+            f"`{sql}`"
+        )
+
+    # Normalise column names
+    cols = {c.lower(): c for c in data[0].keys()}
+    colset = set(cols.keys())
+
+    # Helper for safe col access
+    def c(name: str) -> str:
+        return cols.get(name.lower(), name)
+
+    # 1) Billing by project (most common pattern)
+    if {"project_code", "project_name"}.issubset(colset) and (
+        "cg_billing" in colset or "citi_billing" in colset
+    ):
+        lines = []
+        total_cg = 0.0
+        total_citi = 0.0
+        for row in data:
+            pcode = row.get(c("project_code"))
+            pname = row.get(c("project_name"))
+            cg_b = float(row.get(c("cg_billing"), 0) or 0)
+            ct_b = float(row.get(c("citi_billing"), 0) or 0)
+            total_cg += cg_b
+            total_citi += ct_b
+            lines.append(
+                f"- **{pcode} – {pname}** · CG billing: {cg_b:,.2f} · Citi billing: {ct_b:,.2f}"
+            )
+
+        header = "Here is the billing summary by project based on the database values:\n\n"
+        footer = (
+            f"\n**Totals across all listed projects** · "
+            f"CG: {total_cg:,.2f} · Citi: {total_citi:,.2f}"
+        )
+        return header + "\n".join(lines) + footer
+
+    # 2) Employees with mismatched / incomplete timesheets
+    if "reconciled_status" in colset and (
+        "name" in colset or "employee_id" in colset or "citi_email" in colset
+    ):
+        lines = []
+        for row in data:
+            name = row.get(c("name")) or "Unknown"
+            emp_id = row.get(c("employee_id"))
+            email = row.get(c("citi_email")) or row.get(c("cg_email"))
+            month = row.get(c("month"))
+            status = row.get(c("reconciled_status"))
+            scg = row.get(c("status_cg"))
+            sciti = row.get(c("status_citi"))
+            parts = [f"**{name}**"]
+            if emp_id:
+                parts.append(f"(ID {emp_id})")
+            if email:
+                parts.append(f"— {email}")
+            meta = []
+            if month:
+                meta.append(f"month={month}")
+            if status:
+                meta.append(f"overall={status}")
+            if scg:
+                meta.append(f"CG={scg}")
+            if sciti:
+                meta.append(f"Citi={sciti}")
+            line = " ".join(parts)
+            if meta:
+                line += " · " + ", ".join(meta)
+            lines.append(f"- {line}")
+
+        return (
+            f"I found **{len(data)}** employee-timesheet records matching your criteria:\n\n"
+            + "\n".join(lines)
+            + "\n\n(From SQL: `" + sql + "`)"
+        )
+
+    # 3) Leave / time-off usage pattern
+    if ("annual_leave_allowance" in colset and "days_taken" in colset) or (
+        "total_leave" in colset
+    ):
+        days_col = c("days_taken") if "days_taken" in colset else c("total_leave")
+        lines = []
+        for row in data:
+            name = row.get(c("name")) or "Unknown"
+            allowance = float(row.get(c("annual_leave_allowance"), 0) or 0)
+            taken = float(row.get(days_col, 0) or 0)
+            remaining = max(allowance - taken, 0.0)
+            lines.append(
+                f"- **{name}** · used {taken:.1f} days out of {allowance:.1f}, "
+                f"remaining {remaining:.1f}"
+            )
+
+        return (
+            "Here is the annual leave usage by employee (based on actual DB values):\n\n"
+            + "\n".join(lines)
+            + "\n\n(From SQL: `" + sql + "`)"
+        )
+
+    # 4) Generic summary – do not invent domain logic
+    # Show first few rows as a markdown table
+    head = data[:10]
+    headers = list(head[0].keys())
+
+    table_lines = []
+    # header row
+    table_lines.append("| " + " | ".join(headers) + " |")
+    table_lines.append("| " + " | ".join(["---"] * len(headers)) + " |")
+    for row in head:
+        vals = []
+        for h in headers:
+            v = row.get(h)
+            if isinstance(v, float):
+                vals.append(f"{v:.2f}")
+            else:
+                vals.append(str(v))
+        table_lines.append("| " + " | ".join(vals) + " |")
+
+    more_note = ""
+    if len(data) > len(head):
+        more_note = f"\n\n…and {len(data) - len(head)} more rows."
+
+    return (
+        "I executed the following query:\n\n"
+        f"`{sql}`\n\n"
+        "Here are the first rows returned:\n\n"
+        + "\n".join(table_lines)
+        + more_note
+    )
+
+class ChatRequest(BaseModel):
+    question: str
+    project_code: str | None = None
+
+
+@app.post("/api/chat")
+def chat_with_semantic_model(
+    req: ChatRequest,
+    db: Session = Depends(get_db),
+):
+    """
+    Semantic chat endpoint:
+    1) Use LLM ONLY to generate SQL.
+    2) Execute SQL safely.
+    3) Summarise deterministically from DB rows (no LLM touching numbers).
+    """
+    question = req.question.strip()
+    project_code = (req.project_code or "").strip() or None
+
+    # 1) Generate SQL via LLM
+    try:
+        sql = generate_sql_from_question(question, project_code)
+    except HTTPException as e:
+        # propagate our structured error
+        raise
+    except Exception as e:
+        raise HTTPException(
+            500, f"Error while generating SQL from question: {e}"
+        ) from e
+
+    # 2) Execute SQL safely
+    try:
+        result = db.execute(text(sql))
+        rows = result.fetchall()
+    except Exception as e:
+        # Surface SQL + error to the UI, for debugging in hackathon
+        raise HTTPException(
+            500, f"Failed to execute generated SQL: {e}\n[SQL: {sql}]"
+        ) from e
+
+    # 3) Summarise purely from DB rows
+    answer = summarise_query_result(question, sql, rows)
+
+    return {
+        "ok": True,
+        "question": question,
+        "sql": sql,
+        "row_count": len(rows),
+        "answer": answer,
+    }
 
 
 @app.post("/api/chatbot")
